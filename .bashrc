@@ -173,3 +173,285 @@ terraform() {
         command terraform "$@"
     fi
 }
+
+ssmconnect() {
+    local INSTANCE_NAME=$1
+
+    if [ -z "$INSTANCE_NAME" ]; then
+        # No instance name provided, show all running instances
+        echo "No instance name provided. Showing all running instances:"
+        
+        # Get all running instances
+        local ALL_INSTANCES_JSON=$(aws ec2 describe-instances \
+            --filters "Name=instance-state-name,Values=running" \
+            --query "Reservations[*].Instances[*].[InstanceId,LaunchTime,ImageId,Tags[?Key=='Name'].Value|[0]]" \
+            --output json)
+        
+        # Check if any instances were found
+        if [ "$ALL_INSTANCES_JSON" = "[]" ] || [ "$ALL_INSTANCES_JSON" = "[[]]" ]; then
+            echo "No running instances found"
+            return 1
+        fi
+        
+        # Build instance list in memory
+        local INSTANCE_LIST=""
+        
+        # Get flattened instance data
+        local FLATTENED=$(echo "$ALL_INSTANCES_JSON" | jq -r 'flatten')
+        local ALL_INSTANCE_COUNT=$(echo "$FLATTENED" | jq -r 'length / 4' | cut -d. -f1)
+    
+        # Process instances in groups of 4 (InstanceId, LaunchTime, ImageId, Name)
+        for ((i=0; i<$ALL_INSTANCE_COUNT*4; i+=4)); do
+            local INSTANCE_ID=$(echo "$FLATTENED" | jq -r ".[$i]")
+            local LAUNCH_TIME=$(echo "$FLATTENED" | jq -r ".[$((i+1))]")
+            local AMI_ID=$(echo "$FLATTENED" | jq -r ".[$((i+2))]")
+            local NAME_TAG=$(echo "$FLATTENED" | jq -r ".[$((i+3))]")
+            
+            # Handle null name tag
+            if [ "$NAME_TAG" = "null" ] || [ -z "$NAME_TAG" ]; then
+                NAME_TAG="(no name)"
+            fi
+            
+            # Get AMI name
+            local AMI_NAME=$(aws ec2 describe-images --image-ids "$AMI_ID" --query "Images[0].Name" --output text 2>/dev/null || echo "Unknown")
+            
+            # Format launch time for better readability
+            local FORMATTED_LAUNCH_TIME=$(date -j -f "%Y-%m-%dT%H:%M:%S" "${LAUNCH_TIME%.*}" "+%Y-%m-%d %H:%M:%S" 2>/dev/null || echo "$LAUNCH_TIME")
+            
+            # Add to instance list with name tag first for better visibility
+            INSTANCE_LIST="${INSTANCE_LIST}${INSTANCE_ID} - ${NAME_TAG} - ${FORMATTED_LAUNCH_TIME} - ${AMI_NAME} - ${AMI_ID}\n"
+        done
+        
+        # Use fzf to select instance
+        local SELECTED_LINE=$(echo -e "$INSTANCE_LIST" | fzf --prompt="Select instance: ")
+        
+        if [ -n "$SELECTED_LINE" ]; then
+            # Extract instance ID from selected line (first part before the first dash)
+            local SELECTED_INSTANCE_ID=$(echo "$SELECTED_LINE" | cut -d' ' -f1)
+            echo "Connecting to instance: $SELECTED_INSTANCE_ID"
+            aws ssm start-session --target "$SELECTED_INSTANCE_ID"
+        else
+            echo "No instance selected. Exiting."
+            return 1
+        fi
+        return 0
+    fi
+
+    # Get all running instances with the specified name
+    local INSTANCES_JSON=$(aws ec2 describe-instances \
+        --filters "Name=tag:Name,Values=$INSTANCE_NAME" "Name=instance-state-name,Values=running" \
+        --query "Reservations[*].Instances[*].[InstanceId,LaunchTime,ImageId]" \
+        --output json)
+
+    # Check if any instances were found
+    if [ "$INSTANCES_JSON" = "[]" ] || [ "$INSTANCES_JSON" = "[[]]" ]; then
+        echo "No running instances found with name: $INSTANCE_NAME"
+        return 1
+    fi
+
+    # Flatten the nested array and count instances
+    local INSTANCE_COUNT=$(echo "$INSTANCES_JSON" | jq -r 'flatten | length / 3' | cut -d. -f1)
+
+    if [ "$INSTANCE_COUNT" -eq 1 ]; then
+        # Single instance found, connect directly
+        local INSTANCE_ID=$(echo "$INSTANCES_JSON" | jq -r 'flatten[0]')
+        echo "Connecting to instance: $INSTANCE_ID"
+        aws ssm start-session --target "$INSTANCE_ID"
+    else
+        # Multiple instances found, let user choose
+        echo "Multiple instances found with name '$INSTANCE_NAME'. Please select one:"
+        
+        # Build instance list in memory
+        local INSTANCE_LIST=""
+        
+        # Get flattened instance data
+        local FLATTENED=$(echo "$INSTANCES_JSON" | jq -r 'flatten')
+    
+        # Process instances in groups of 3 (InstanceId, LaunchTime, ImageId)
+        for ((i=0; i<$INSTANCE_COUNT*3; i+=3)); do
+            local INSTANCE_ID=$(echo "$FLATTENED" | jq -r ".[$i]")
+            local LAUNCH_TIME=$(echo "$FLATTENED" | jq -r ".[$((i+1))]")
+            local AMI_ID=$(echo "$FLATTENED" | jq -r ".[$((i+2))]")
+            
+            # Get AMI name
+            local AMI_NAME=$(aws ec2 describe-images --image-ids "$AMI_ID" --query "Images[0].Name" --output text 2>/dev/null || echo "Unknown")
+            
+            # Format launch time for better readability
+            local FORMATTED_LAUNCH_TIME=$(date -j -f "%Y-%m-%dT%H:%M:%S" "${LAUNCH_TIME%.*}" "+%Y-%m-%d %H:%M:%S" 2>/dev/null || echo "$LAUNCH_TIME")
+            
+            # Add to instance list
+            INSTANCE_LIST="${INSTANCE_LIST}${INSTANCE_ID} - ${FORMATTED_LAUNCH_TIME} - ${AMI_NAME} - ${AMI_ID}\n"
+        done
+        
+        # Use fzf to select instance
+        local SELECTED_LINE=$(echo -e "$INSTANCE_LIST" | fzf --prompt="Select instance: ")
+        
+        if [ -n "$SELECTED_LINE" ]; then
+            # Extract instance ID from selected line (first part before the first dash)
+            local SELECTED_INSTANCE_ID=$(echo "$SELECTED_LINE" | cut -d' ' -f1)
+            echo "Connecting to instance: $SELECTED_INSTANCE_ID"
+            aws ssm start-session --target "$SELECTED_INSTANCE_ID"
+        else
+            echo "No instance selected. Exiting."
+            return 1
+        fi
+    fi
+}
+ssmportfwd() {
+    local INSTANCE_NAME=$1
+    local TARGET_PORT=$2
+    local LOCAL_PORT=$3
+
+    if [ -z "$INSTANCE_NAME" ]; then
+        # No instance name provided, show all running instances
+        echo "No instance name provided. Showing all running instances:"
+        
+        # Get all running instances
+        local ALL_INSTANCES_JSON=$(aws ec2 describe-instances \
+            --filters "Name=instance-state-name,Values=running" \
+            --query "Reservations[*].Instances[*].[InstanceId,LaunchTime,ImageId,Tags[?Key=='Name'].Value|[0]]" \
+            --output json)
+        
+        # Check if any instances were found
+        if [ "$ALL_INSTANCES_JSON" = "[]" ] || [ "$ALL_INSTANCES_JSON" = "[[]]" ]; then
+            echo "No running instances found"
+            return 1
+        fi
+        
+        # Build instance list in memory
+        local INSTANCE_LIST=""
+        
+        # Get flattened instance data
+        local FLATTENED=$(echo "$ALL_INSTANCES_JSON" | jq -r 'flatten')
+        local ALL_INSTANCE_COUNT=$(echo "$FLATTENED" | jq -r 'length / 4' | cut -d. -f1)
+        
+        # Process instances in groups of 4 (InstanceId, LaunchTime, ImageId, Name)
+        for ((i=0; i<$ALL_INSTANCE_COUNT*4; i+=4)); do
+            local INSTANCE_ID=$(echo "$FLATTENED" | jq -r ".[$i]")
+            local LAUNCH_TIME=$(echo "$FLATTENED" | jq -r ".[$((i+1))]")
+            local AMI_ID=$(echo "$FLATTENED" | jq -r ".[$((i+2))]")
+            local NAME_TAG=$(echo "$FLATTENED" | jq -r ".[$((i+3))]")
+            
+            # Handle null name tag
+            if [ "$NAME_TAG" = "null" ] || [ -z "$NAME_TAG" ]; then
+                NAME_TAG="(no name)"
+            fi
+            
+            # Format launch time for better readability
+            local FORMATTED_LAUNCH_TIME=$(date -j -f "%Y-%m-%dT%H:%M:%S" "${LAUNCH_TIME%.*}" "+%Y-%m-%d %H:%M:%S" 2>/dev/null || echo "$LAUNCH_TIME")
+            
+            # Add to instance list with instance ID, name, launch time, and AMI ID
+            INSTANCE_LIST="${INSTANCE_LIST}${INSTANCE_ID} - ${NAME_TAG} - ${FORMATTED_LAUNCH_TIME} - ${AMI_ID}\n"
+        done
+        
+        # Use fzf to select instance
+        local SELECTED_LINE=$(echo -e "$INSTANCE_LIST" | fzf --prompt="Select instance for port forwarding: ")
+        
+        if [ -n "$SELECTED_LINE" ]; then
+            # Extract instance ID from selected line (first part before the first dash)
+            local SELECTED_INSTANCE_ID=$(echo "$SELECTED_LINE" | cut -d' ' -f1)
+            echo "Selected instance: $SELECTED_INSTANCE_ID"
+            
+            # Prompt for ports
+            read -p "Enter target port on instance: " TARGET_PORT
+            read -p "Enter local port (press enter for same as target): " LOCAL_PORT
+            
+            # Use target port as local port if not specified
+            if [ -z "$LOCAL_PORT" ]; then
+                LOCAL_PORT=$TARGET_PORT
+            fi
+            
+            echo "Starting port forwarding: localhost:$LOCAL_PORT -> $SELECTED_INSTANCE_ID:$TARGET_PORT"
+            aws ssm start-session --target "$SELECTED_INSTANCE_ID" \
+                --document-name AWS-StartPortForwardingSession \
+                --parameters "portNumber=['$TARGET_PORT'],localPortNumber=['$LOCAL_PORT']"
+        else
+            echo "No instance selected. Exiting."
+            return 1
+        fi
+        return 0
+    fi
+
+    # Instance name provided, find the instance
+    local INSTANCES_JSON=$(aws ec2 describe-instances \
+        --filters "Name=tag:Name,Values=$INSTANCE_NAME" "Name=instance-state-name,Values=running" \
+        --query "Reservations[*].Instances[*].[InstanceId,LaunchTime,ImageId]" \
+        --output json)
+
+    # Check if any instances were found
+    if [ "$INSTANCES_JSON" = "[]" ] || [ "$INSTANCES_JSON" = "[[]]" ]; then
+        echo "No running instances found with name: $INSTANCE_NAME"
+        return 1
+    fi
+
+    # Flatten the nested array and count instances
+    local INSTANCE_COUNT=$(echo "$INSTANCES_JSON" | jq -r 'flatten | length / 3' | cut -d. -f1)
+    local SELECTED_INSTANCE_ID=""
+
+    if [ "$INSTANCE_COUNT" -eq 1 ]; then
+        # Single instance found, use it directly
+        SELECTED_INSTANCE_ID=$(echo "$INSTANCES_JSON" | jq -r 'flatten[0]')
+        echo "Found instance: $SELECTED_INSTANCE_ID"
+    else
+        # Multiple instances found, let user choose
+        echo "Multiple instances found with name '$INSTANCE_NAME'. Please select one:"
+        
+        # Build instance list in memory
+        local INSTANCE_LIST=""
+        
+        # Get flattened instance data
+        local FLATTENED=$(echo "$INSTANCES_JSON" | jq -r 'flatten')
+        
+        # Process instances in groups of 3 (InstanceId, LaunchTime, ImageId)
+        for ((i=0; i<$INSTANCE_COUNT*3; i+=3)); do
+            local INSTANCE_ID=$(echo "$FLATTENED" | jq -r ".[$i]")
+            local LAUNCH_TIME=$(echo "$FLATTENED" | jq -r ".[$((i+1))]")
+            local AMI_ID=$(echo "$FLATTENED" | jq -r ".[$((i+2))]")
+            
+            # Get AMI name
+            local AMI_NAME=$(aws ec2 describe-images --image-ids "$AMI_ID" --query "Images[0].Name" --output text 2>/dev/null || echo "Unknown")
+            
+            # Format launch time for better readability
+            local FORMATTED_LAUNCH_TIME=$(date -j -f "%Y-%m-%dT%H:%M:%S" "${LAUNCH_TIME%.*}" "+%Y-%m-%d %H:%M:%S" 2>/dev/null || echo "$LAUNCH_TIME")
+            
+            # Add to instance list
+            INSTANCE_LIST="${INSTANCE_LIST}${INSTANCE_ID} - ${FORMATTED_LAUNCH_TIME} - ${AMI_NAME} - ${AMI_ID}\n"
+        done
+        
+        # Use fzf to select instance
+        local SELECTED_LINE=$(echo -e "$INSTANCE_LIST" | fzf --prompt="Select instance for port forwarding: ")
+        
+        if [ -n "$SELECTED_LINE" ]; then
+            # Extract instance ID from selected line (first part before the first dash)
+            SELECTED_INSTANCE_ID=$(echo "$SELECTED_LINE" | cut -d' ' -f1)
+            echo "Selected instance: $SELECTED_INSTANCE_ID"
+        else
+            echo "No instance selected. Exiting."
+            return 1
+        fi
+    fi
+
+    # Handle port parameters
+    if [ -z "$TARGET_PORT" ]; then
+        read -p "Enter target port on instance: " TARGET_PORT
+    fi
+
+    if [ -z "$LOCAL_PORT" ]; then
+        read -p "Enter local port (press enter for same as target): " LOCAL_PORT
+        # Use target port as local port if not specified
+        if [ -z "$LOCAL_PORT" ]; then
+            LOCAL_PORT=$TARGET_PORT
+        fi
+    fi
+
+    # Validate ports are numeric
+    if ! [[ "$TARGET_PORT" =~ ^[0-9]+$ ]] || ! [[ "$LOCAL_PORT" =~ ^[0-9]+$ ]]; then
+        echo "Error: Ports must be numeric"
+        return 1
+    fi
+
+    echo "Starting port forwarding: localhost:$LOCAL_PORT -> $SELECTED_INSTANCE_ID:$TARGET_PORT"
+    aws ssm start-session --target "$SELECTED_INSTANCE_ID" \
+        --document-name AWS-StartPortForwardingSession \
+        --parameters "portNumber=['$TARGET_PORT'],localPortNumber=['$LOCAL_PORT']"
+}

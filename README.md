@@ -28,6 +28,37 @@ I recommend using SSO profiles.
 
 Runs "aws sts get-caller-identity"
 
+#### ssmconnect [instance_name]
+
+Connect to EC2 instances via AWS Systems Manager Session Manager.
+
+**Usage:**
+- `ssmconnect` - Browse all running instances with fzf selection
+- `ssmconnect <instance_name>` - Connect to specific instance (prompts if multiple found)
+
+**Features:**
+- Interactive instance browser showing Instance ID, Name, Launch Time, AMI Name, and AMI ID
+- Handles multiple instances with same name via fzf selection
+- Direct connection for single instance matches
+
+#### ssmportfwd [instance_name] [target_port] [local_port]
+
+Set up port forwarding to EC2 instances via AWS Systems Manager.
+
+**Usage:**
+- `ssmportfwd` - Browse instances + prompt for ports
+- `ssmportfwd <instance_name>` - Select instance + prompt for ports  
+- `ssmportfwd <instance_name> <target_port>` - Prompt for local port only
+- `ssmportfwd <instance_name> <target_port> <local_port>` - Direct connection
+
+**Features:**
+- Interactive instance selection with detailed information
+- Smart port defaulting (local port defaults to target port)
+- Port validation (ensures numeric input)
+- Supports multiple instances with same name
+
+
+
 ### Git
 
 #### gc
